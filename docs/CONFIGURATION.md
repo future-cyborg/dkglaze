@@ -57,6 +57,8 @@ features:
         - all
 ```
 
+By default, `dkglaze run` also adds a `--name <dirbase>-<profile>-<rand4>` flag to `docker run`, for example `myproject-default-a1b2`. `dirbase` is the sanitized name of the current directory, `profile` is the active profile, and `rand4` is four random hex characters, so repeated runs don't collide with containers left behind (dkglaze doesn't add `--rm`). This is skipped entirely if you pass `--name` or `--name=...` yourself, either in `run.args` or on the command line.
+
 `build.args` values (static or `cmd:`-derived) are passed to Docker as `--build-arg` and appear in plain text in dkglaze's log output and in `docker history` of the built image. Don't put secrets in them — use [BuildKit secret mounts](https://docs.docker.com/build/building/secrets/) in your template instead.
 
 **How `run.args`/`run.mounts` are expanded:** each entry is run through a shell (see [Security model](#security-model) for which configs are trusted to do this). `run.args` entries are word-split and glob-expanded like a shell command line — e.g. a single entry `--gpus all` becomes **two** args (write it as two list entries, `- --gpus` / `- all`, as above), and a literal `*` expands against files in the current directory. `run.mounts` entries are expanded as a whole (`~`, `$VAR`, `$(...)`) but not word-split, so a single mount string stays one `--volume` value — just don't leave unquoted spaces in the path.

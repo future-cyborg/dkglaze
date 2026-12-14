@@ -185,15 +185,104 @@ func TestPlanRun(t *testing.T) {
 		Run:    config.Run{Args: []string{"--rm"}, Mounts: []string{"/a:/a"}},
 	}
 
-	got := planRun("ubuntu:22.04", resolved, []string{"-it"})
+	got := planRun("ubuntu:22.04", resolved, "myname", []string{"-it"})
 
 	if got.Image != "ubuntu-dev:22.04" {
 		t.Errorf("image: got %q, want %q", got.Image, "ubuntu-dev:22.04")
 	}
 
+	want := []string{
+		"docker", "run", "--name", "myname", "--rm", "--volume", "/a:/a", "-it", "ubuntu-dev:22.04",
+	}
+	if !slices.Equal(got.Command, want) {
+		t.Errorf("command:\n got:  %q\n want: %q", got.Command, want)
+	}
+}
+
+func TestPlanRun_NoNameOmitsFlag(t *testing.T) {
+	resolved := &config.ResolvedConfig{
+		Suffix: "dev",
+		Run:    config.Run{Args: []string{"--rm"}, Mounts: []string{"/a:/a"}},
+	}
+
+	got := planRun("ubuntu:22.04", resolved, "", []string{"-it"})
+
 	want := []string{"docker", "run", "--rm", "--volume", "/a:/a", "-it", "ubuntu-dev:22.04"}
 	if !slices.Equal(got.Command, want) {
 		t.Errorf("command:\n got:  %q\n want: %q", got.Command, want)
+	}
+}
+
+func TestSanitizeNamePart(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{in: "MyProject", want: "myproject"},
+		{in: "my project!", want: "my-project"},
+		{in: "a  --  b", want: "a-b"},
+		{in: "keep_under.score", want: "keep_under.score"},
+		{in: "--edge--", want: "edge"},
+		{in: ".hidden", want: "hidden"},
+		{in: "!!!", want: ""},
+		{in: "", want: ""},
+	}
+
+	for _, tc := range cases {
+		if got := sanitizeNamePart(tc.in); got != tc.want {
+			t.Errorf("sanitizeNamePart(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestContainerName(t *testing.T) {
+	cases := []struct {
+		name, dir, profile, id, want string
+	}{
+		{name: "all parts", dir: "/home/u/myproject", profile: "default", id: "a1b2", want: "myproject-default-a1b2"},
+		{name: "sanitizes dir", dir: "/x/My Project", profile: "gpu", id: "ff00", want: "my-project-gpu-ff00"},
+		{name: "empty dir base skipped", dir: "/", profile: "default", id: "a1b2", want: "default-a1b2"},
+		{name: "empty profile skipped", dir: "/x/proj", profile: "!!", id: "a1b2", want: "proj-a1b2"},
+		{name: "empty id skipped", dir: "/x/proj", profile: "dev", id: "", want: "proj-dev"},
+		{name: "all empty", dir: "/", profile: "", id: "", want: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := containerName(tc.dir, tc.profile, tc.id); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHasNameFlag(t *testing.T) {
+	cases := []struct {
+		name string
+		args [][]string
+		want bool
+	}{
+		{name: "none", args: [][]string{{"--rm"}, {"-it"}}, want: false},
+		{name: "separate", args: [][]string{{"--rm"}, {"--name", "x"}}, want: true},
+		{name: "equals", args: [][]string{{"--name=x"}}, want: true},
+		{name: "in second list", args: [][]string{nil, {"--name=x"}}, want: true},
+		{name: "no lists", want: false},
+		{name: "prefix only is not a flag", args: [][]string{{"--names"}}, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasNameFlag(tc.args...); got != tc.want {
+				t.Errorf("got %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNameFlag(t *testing.T) {
+	if got := nameFlag(""); got != nil {
+		t.Errorf("nameFlag(\"\") = %q, want nil", got)
+	}
+
+	if got := nameFlag("n"); !slices.Equal(got, []string{"--name", "n"}) {
+		t.Errorf("nameFlag(\"n\") = %q", got)
 	}
 }
 

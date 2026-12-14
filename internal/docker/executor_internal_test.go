@@ -102,8 +102,20 @@ type harness struct {
 	execs fakeCmds // final replace-process invocation (deps.execCmd)
 }
 
+// fakeCwd and fakeRandomID make the generated container name deterministic:
+// "project-default-ab12" for multiConfig.
+const (
+	fakeCwd      = "/host/project"
+	fakeRandomID = "ab12"
+	fakeName     = "project-default-ab12"
+)
+
 func (h *harness) newDeps() *deps {
-	return &deps{images: &h.imgs, runCmd: h.cmds.run, execCmd: h.execs.exec}
+	return &deps{
+		images: &h.imgs, runCmd: h.cmds.run, execCmd: h.execs.exec,
+		getwd:    func() (string, error) { return fakeCwd, nil },
+		randomID: func() string { return fakeRandomID },
+	}
 }
 
 func writeTestFile(t *testing.T, path, content string) {
@@ -187,6 +199,21 @@ profiles:
     features:
       - base
 `
+
+// multiConfigWithName is multiConfig with the base feature's run args set to
+// the given flags. Empty entries are dropped.
+func multiConfigWithName(flags ...string) string {
+	var args []string
+
+	for _, f := range flags {
+		if f != "" {
+			args = append(args, `"`+f+`"`)
+		}
+	}
+
+	return strings.Replace(multiConfig, `args: ["--rm"]`,
+		`args: ["--rm", `+strings.Join(args, ", ")+`]`, 1)
+}
 
 const noTemplatesConfig = `defaults:
   suffix: test
@@ -440,6 +467,55 @@ func TestRunWith_DryRunPrintsAndDoesNothingElse(t *testing.T) {
 	}
 }
 
+func TestRunWith_RespectsExplicitName(t *testing.T) {
+	cases := []struct {
+		name     string
+		config   string
+		runArgs  []string
+		wantArgs []string
+	}{
+		{
+			name:     "config run args with separate value",
+			config:   multiConfigWithName("--name", "custom"),
+			wantArgs: []string{"docker", "run", "--rm", "--name", "custom", "--volume", "/host:/container", tagRun},
+		},
+		{
+			name:     "config run args with equals",
+			config:   multiConfigWithName("--name=custom", ""),
+			wantArgs: []string{"docker", "run", "--rm", "--name=custom", "--volume", "/host:/container", tagRun},
+		},
+		{
+			name:     "user run args with separate value",
+			config:   multiConfig,
+			runArgs:  []string{"--name", "custom"},
+			wantArgs: []string{"docker", "run", "--rm", "--volume", "/host:/container", "--name", "custom", tagRun},
+		},
+		{
+			name:     "user run args with equals",
+			config:   multiConfig,
+			runArgs:  []string{"--name=custom"},
+			wantArgs: []string{"docker", "run", "--rm", "--volume", "/host:/container", "--name=custom", tagRun},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupConfig(t, tc.config)
+			h := &harness{}
+			h.imgs.exists = map[string]bool{tagRun: true}
+
+			err := runWith(context.Background(), h.newDeps(), &RunOptions{
+				Image: "ubuntu:22.04", RunArgs: tc.runArgs,
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			assertArgvs(t, h.execs.argvs, [][]string{tc.wantArgs})
+		})
+	}
+}
+
 func TestRunWith_ImageExistsExecsWithArgv(t *testing.T) {
 	setupConfig(t, multiConfig)
 	h := &harness{}
@@ -453,7 +529,7 @@ func TestRunWith_ImageExistsExecsWithArgv(t *testing.T) {
 	}
 
 	assertArgvs(t, h.execs.argvs, [][]string{
-		{"docker", "run", "--rm", "--volume", "/host:/container", "-it", tagRun},
+		{"docker", "run", "--name", fakeName, "--rm", "--volume", "/host:/container", "-it", tagRun},
 	})
 
 	if len(h.cmds.argvs) != 0 {
@@ -475,7 +551,7 @@ func TestRunWith_MissingImageBuildsThenExecs(t *testing.T) {
 		buildStepArgv(tagStep1, templates),
 	})
 	assertArgvs(t, h.execs.argvs, [][]string{
-		{"docker", "run", "--rm", "--volume", "/host:/container", tagRun},
+		{"docker", "run", "--name", fakeName, "--rm", "--volume", "/host:/container", tagRun},
 	})
 }
 
@@ -507,7 +583,10 @@ func TestRunWith_FeaturesMergedIntoCommand(t *testing.T) {
 	}
 
 	assertArgvs(t, h.execs.argvs, [][]string{
-		{"docker", "run", "--rm", "-e", "X=1", "--volume", "/host:/container", "--volume", "/a:/a", tagRun},
+		{
+			"docker", "run", "--name", fakeName, "--rm", "-e", "X=1",
+			"--volume", "/host:/container", "--volume", "/a:/a", tagRun,
+		},
 	})
 }
 
