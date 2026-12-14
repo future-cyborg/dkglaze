@@ -2,7 +2,9 @@ package docker
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	imageapi "github.com/moby/moby/api/types/image"
 
@@ -92,15 +94,84 @@ type runPlan struct {
 	Command []string
 }
 
-// planRun builds the docker run argv. The resolved config supplies the run
-// args and mounts, and runArgs are passed straight through to docker run.
-func planRun(image string, resolved *config.ResolvedConfig, runArgs []string) runPlan {
+// planRun builds the docker run argv. name is passed as --name when non-empty.
+// The resolved config supplies the run args and mounts, and runArgs are passed
+// straight through to docker run.
+func planRun(image string, resolved *config.ResolvedConfig, name string, runArgs []string) runPlan {
 	newImage := newImageName(image, resolved.Suffix)
 
 	return runPlan{
-		Image:   newImage,
-		Command: runCommand(newImage, resolved.Run.Args, mountFlagsFromResolved(resolved), runArgs),
+		Image: newImage,
+		Command: runCommand(newImage,
+			nameFlag(name), resolved.Run.Args, mountFlagsFromResolved(resolved), runArgs),
 	}
+}
+
+// sanitizeNamePart lowercases s, keeps [a-z0-9_.], and collapses every run of
+// other characters into a single '-'. Leading and trailing '-', '_' and '.' are
+// trimmed so the part is safe to start a Docker container name.
+func sanitizeNamePart(s string) string {
+	var (
+		b       strings.Builder
+		pending bool
+	)
+
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' {
+			if pending && b.Len() > 0 {
+				b.WriteByte('-')
+			}
+
+			pending = false
+
+			b.WriteRune(r)
+
+			continue
+		}
+
+		pending = true
+	}
+
+	return strings.Trim(b.String(), "-_.")
+}
+
+// containerName joins the sanitized base of dir, the sanitized profile and the
+// raw randomID with '-'. Components that sanitize to empty are skipped.
+func containerName(dir, profile, randomID string) string {
+	parts := []string{sanitizeNamePart(filepath.Base(dir)), sanitizeNamePart(profile), randomID}
+
+	var kept []string
+
+	for _, part := range parts {
+		if part != "" {
+			kept = append(kept, part)
+		}
+	}
+
+	return strings.Join(kept, "-")
+}
+
+// hasNameFlag reports whether any of the argument lists already sets a container
+// name with --name or --name=.
+func hasNameFlag(argLists ...[]string) bool {
+	for _, args := range argLists {
+		for _, arg := range args {
+			if arg == dockerNameFlag || strings.HasPrefix(arg, dockerNameFlag+"=") {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// nameFlag returns the --name flag for name, or nil when name is empty.
+func nameFlag(name string) []string {
+	if name == "" {
+		return nil
+	}
+
+	return []string{dockerNameFlag, name}
 }
 
 // profileSelection records which profile was requested and which one ends up active

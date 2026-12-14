@@ -2,14 +2,18 @@ package docker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	goerrors "errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/moby/moby/client"
 
@@ -34,9 +38,21 @@ var _ imageClient = (*client.Client)(nil)
 // deps bundles the side-effecting dependencies used by the package's
 // operations so that they can be driven by fakes in tests.
 type deps struct {
-	images  imageClient
-	runCmd  func(ctx context.Context, argv []string) error
-	execCmd func(argv []string) error
+	images   imageClient
+	runCmd   func(ctx context.Context, argv []string) error
+	execCmd  func(argv []string) error
+	getwd    func() (string, error)
+	randomID func() string
+}
+
+// randomContainerSuffix returns 4 random hex characters for container names.
+func randomContainerSuffix() string {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+
+	return hex.EncodeToString(b[:])
 }
 
 // inspectContext returns the JSON output of `docker context inspect` for the
@@ -174,7 +190,10 @@ func withDeps(fn func(*deps) error) error {
 
 	defer func() { _ = cli.Close() }()
 
-	return fn(&deps{images: cli, runCmd: execCommand, execCmd: execReplace})
+	return fn(&deps{
+		images: cli, runCmd: execCommand, execCmd: execReplace,
+		getwd: os.Getwd, randomID: randomContainerSuffix,
+	})
 }
 
 // execCommand runs command as a child process, streaming its stdio to ours.

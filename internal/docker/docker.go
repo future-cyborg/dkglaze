@@ -28,6 +28,7 @@ const (
 	dockerLabelFlag = "--label"
 	dockerTagFlag   = "-t"
 	dockerFileFlag  = "-f"
+	dockerNameFlag  = "--name"
 
 	// dkglazeLabel marks images built by this program.
 	dkglazeLabel = "com.dkglaze"
@@ -164,7 +165,12 @@ func runWith(ctx context.Context, d *deps, opts *RunOptions) error {
 		return err
 	}
 
-	plan := planRun(opts.Image, resolved, opts.RunArgs)
+	name, err := runContainerName(d, conf, opts, resolved)
+	if err != nil {
+		return err
+	}
+
+	plan := planRun(opts.Image, resolved, name, opts.RunArgs)
 	logger.PrintColorF(logger.Cyan, "Running '%s'", strings.Join(plan.Command, " "))
 
 	if opts.DryRun {
@@ -177,6 +183,25 @@ func runWith(ctx context.Context, d *deps, opts *RunOptions) error {
 
 	// Exec replaces the process on success, so this must stay the final statement.
 	return errors.Wrap(d.execCmd(plan.Command))
+}
+
+// runContainerName returns the --name for the run as <dirbase>-<profile>-<rand4>.
+// It returns an empty name when the user already passed --name in the run args.
+func runContainerName(
+	d *deps, conf *config.Config, opts *RunOptions, resolved *config.ResolvedConfig,
+) (string, error) {
+	if hasNameFlag(resolved.Run.Args, opts.RunArgs) {
+		return "", nil
+	}
+
+	dir, err := d.getwd()
+	if err != nil {
+		return "", errors.Wrap(fmt.Errorf("get working directory: %w", err))
+	}
+
+	sel := selectProfile(conf, opts.Profile)
+
+	return containerName(dir, sel.Active, d.randomID()), nil
 }
 
 // resolveRun resolves the selected profile and the -f features into the run
