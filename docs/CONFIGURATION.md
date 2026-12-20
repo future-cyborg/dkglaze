@@ -76,6 +76,29 @@ When a profile is activated, its features are merged in list order. For each fea
 
 The result is a flat build+run configuration used for that invocation.
 
+If two mounts (whether from different features in the same profile, or combined with `-f`/`--feature`) resolve to the same container destination path, only one is kept. Later duplicates are dropped and a warning is printed naming the destination, and the kept and dropped mount strings along with their feature names and priorities. This applies uniformly to `dkglaze build`, `dkglaze run`, and `dkglaze config show --resolved`.
+
+Which mount is kept is decided by `mount_priority`, an optional integer that can be set on any feature (in the global config or in `./.dkglaze.yml`):
+
+- **Lower number wins.** On a destination collision, the mount from the feature with the lowest `mount_priority` is kept, regardless of list order.
+- **Default is `100`.** A feature that doesn't set `mount_priority` behaves as `100`.
+- **Ties go to the first occurrence** in resolution order. If nobody sets `mount_priority`, every feature is `100`, so this reproduces the plain first-wins behavior exactly.
+- **Negative values are allowed** and rank above the default (e.g. `-1` beats `0`, which beats `100`). Use `0` for the highest non-negative priority.
+- **Applies uniformly** whether the colliding mounts both come from the profile's own feature list or one of them comes from `-f`/`--feature`. A `-f` feature gets no automatic precedence: it wins a collision only if its `mount_priority` is lower than the competing mount's.
+
+```yaml
+features:
+  shared-cache:
+    run:
+      mounts: ["~/.cache/shared:/cache"]
+  project-cache:
+    run:
+      mounts: ["./.cache:/cache"]
+    mount_priority: 10   # wins over shared-cache's default of 100
+```
+
+A project-local feature can use `mount_priority` to outrank a global feature's mount, but this grants no new capability: a local feature's `run.mounts` still require `--trust` for the run or build that uses them (see [Security model](#security-model)).
+
 A profile can also `extends` another profile instead of (or in addition to) listing every feature itself:
 
 ```yaml
@@ -143,7 +166,7 @@ A few rules keep this predictable and safe:
 - **Local profiles can mix local and global features** (as in the `agent-a` example above) and work for both `dkglaze build -p <name>` and `dkglaze run -p <name>`, exactly like global profiles.
 - **A local (or global) profile can `extends` another profile** — see [Profiles](#profiles) — so a local profile only needs to list what it adds on top of an existing (typically global) profile, instead of duplicating its whole feature list.
 - **`defaults.profile` in `./.dkglaze.yml` overrides the global config's `defaults.profile`** when `-p` is not given, letting a project pick its own default profile without touching the global config. Precedence is: `-p` flag > local `defaults.profile` > global `defaults.profile`. It must name a profile that exists (local or global) once merged, or `dkglaze` errors. Local `defaults:` only supports `profile` — there is no local `suffix` override, and a `suffix:` key under local `defaults:` is a strict-decoding parse error (unlike the global config, unknown keys anywhere in `.dkglaze.yml` are rejected).
-- **`-f/--feature <name>` is `run`-only** and applies only a feature's `run.args`/`run.mounts` — its `build.*` is ignored (with a warning if present), since the image tag is derived from the *profile* name, not from `-f` selections. This means one built image is reused no matter which `-f` combination you pass at runtime.
+- **`-f/--feature <name>` is `run`-only** and applies only a feature's `run.args`/`run.mounts` — its `build.*` is ignored (with a warning if present), since the image tag is derived from the *profile* name, not from `-f` selections. This means one built image is reused no matter which `-f` combination you pass at runtime. A `-f` mount that collides with a profile mount on the same container destination follows the same first-wins rule described in [Profiles](#profiles).
 - **Local-sourced selections are never silent.** Whenever `run` resolves a profile or feature that came from `./.dkglaze.yml` — including a profile picked only because of local `defaults.profile`, or a profile reached via an `extends` chain — it prints a warning naming it and the local file path, so you always know when a run depends on something outside the global config. This also applies with `-n`/dry-run — but dry-run does **not** bypass the `--trust` check above: an untrusted local feature with non-empty `run.args`/`run.mounts` still errors before anything is printed, so `-n` can't be used to safely preview a `.dkglaze.yml` you haven't trusted yet.
 - `dkglaze config list`, `config validate`, and `config show` read the global config only — they never merge `./.dkglaze.yml`. Use `dkglaze build`/`run` (or `completion`) to see local profiles/features take effect. `config show --resolved` additionally resolves **every** global profile to print it, which runs every `cmd:` build arg and shell-expands every profile's `run.args`/`run.mounts` — not just the one you're interested in.
 - Both local and global feature/profile names are tab-completable (see the README's [Shell Completion](../README.md#shell-completion) section).

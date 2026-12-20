@@ -107,6 +107,10 @@
                             }
                         },
                         "additionalProperties": false
+                    },
+                    "mount_priority":
+                    {
+                        "type": "integer"
                     }
                 },
                 "additionalProperties": false

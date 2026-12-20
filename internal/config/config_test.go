@@ -329,6 +329,213 @@ profiles:
 	}
 }
 
+func TestResolveProfile_DuplicateMountDestinationKeepsFirst(t *testing.T) {
+	cleanup := withTempConfigDir(t)
+	defer cleanup()
+
+	if err := config.InitConfig(); err != nil {
+		t.Fatalf("init error: %v", err)
+	}
+
+	paths, _ := config.GetConfigPaths()
+	cfg := `defaults:
+  suffix: test
+  profile: dup
+features:
+  a:
+    run:
+      mounts:
+        - /data:/work
+  b:
+    run:
+      mounts:
+        - /other:/work
+profiles:
+  dup:
+    features:
+      - a
+      - b
+`
+	if err := os.WriteFile(paths.ConfigFile, []byte(cfg), 0o600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+
+	conf, err := config.LoadConfig()
+	if err != nil {
+		t.Fatalf("load error: %v", err)
+	}
+
+	resolved, err := conf.ResolveProfile(context.Background(), "dup", false)
+	if err != nil {
+		t.Fatalf("resolve error: %v", err)
+	}
+
+	if len(resolved.Run.Mounts) != 1 || resolved.Run.Mounts[0] != "/data:/work" {
+		t.Errorf("expected mounts [/data:/work], got %v", resolved.Run.Mounts)
+	}
+
+	if len(resolved.Warnings) != 1 {
+		t.Fatalf("expected exactly one warning, got %v", resolved.Warnings)
+	}
+
+	for _, want := range []string{"/work", "/data:/work", "/other:/work"} {
+		if !strings.Contains(resolved.Warnings[0], want) {
+			t.Errorf("warning %q does not contain %q", resolved.Warnings[0], want)
+		}
+	}
+}
+
+func TestDedupeMounts(t *testing.T) {
+	t.Parallel()
+
+	def := config.DefaultMountPriority
+
+	tests := []struct {
+		name         string
+		in           []config.MountEntry
+		wantDeduped  []string
+		wantWarnings int
+	}{
+		{
+			name: "no duplicates passes through",
+			in: []config.MountEntry{
+				{Feature: "a", Mount: "/a:/x", Priority: def},
+				{Feature: "b", Mount: "/b:/y", Priority: def},
+			},
+			wantDeduped:  []string{"/a:/x", "/b:/y"},
+			wantWarnings: 0,
+		},
+		{
+			name: "same destination drops later mount on equal priority",
+			in: []config.MountEntry{
+				{Feature: "a", Mount: "/a:/x", Priority: def},
+				{Feature: "b", Mount: "/b:/x", Priority: def},
+			},
+			wantDeduped:  []string{"/a:/x"},
+			wantWarnings: 1,
+		},
+		{
+			name: "differing options still collide on destination",
+			in: []config.MountEntry{
+				{Feature: "a", Mount: "/a:/x:ro", Priority: def},
+				{Feature: "b", Mount: "/b:/x:rw", Priority: def},
+			},
+			wantDeduped:  []string{"/a:/x:ro"},
+			wantWarnings: 1,
+		},
+		{
+			name: "bare single-segment mounts collide on themselves",
+			in: []config.MountEntry{
+				{Feature: "a", Mount: "/data", Priority: def},
+				{Feature: "b", Mount: "/data", Priority: def},
+			},
+			wantDeduped:  []string{"/data"},
+			wantWarnings: 1,
+		},
+		{
+			name: "lower priority wins even when later",
+			in: []config.MountEntry{
+				{Feature: "a", Mount: "/a:/x", Priority: def},
+				{Feature: "b", Mount: "/b:/x", Priority: 7},
+			},
+			wantDeduped:  []string{"/b:/x"},
+			wantWarnings: 1,
+		},
+		{
+			name: "explicit zero beats default",
+			in: []config.MountEntry{
+				{Feature: "a", Mount: "/a:/x", Priority: def},
+				{Feature: "b", Mount: "/b:/x", Priority: 0},
+			},
+			wantDeduped:  []string{"/b:/x"},
+			wantWarnings: 1,
+		},
+		{
+			name: "negative priority beats default",
+			in: []config.MountEntry{
+				{Feature: "a", Mount: "/a:/x", Priority: def},
+				{Feature: "b", Mount: "/b:/x", Priority: -5},
+			},
+			wantDeduped:  []string{"/b:/x"},
+			wantWarnings: 1,
+		},
+		{
+			name: "equal non-default priority falls back to first occurrence",
+			in: []config.MountEntry{
+				{Feature: "a", Mount: "/a:/x", Priority: 7},
+				{Feature: "b", Mount: "/b:/x", Priority: 7},
+			},
+			wantDeduped:  []string{"/a:/x"},
+			wantWarnings: 1,
+		},
+		{
+			name: "identical strings at same priority keep one entry",
+			in: []config.MountEntry{
+				{Feature: "a", Mount: "/a:/x", Priority: def},
+				{Feature: "b", Mount: "/a:/x", Priority: def},
+			},
+			wantDeduped:  []string{"/a:/x"},
+			wantWarnings: 1,
+		},
+		{
+			name: "priority winner keeps relative order of survivors",
+			in: []config.MountEntry{
+				{Feature: "a", Mount: "/a:/x", Priority: def},
+				{Feature: "b", Mount: "/b:/y", Priority: def},
+				{Feature: "c", Mount: "/c:/x", Priority: 1},
+				{Feature: "d", Mount: "/d:/z", Priority: def},
+			},
+			wantDeduped:  []string{"/b:/y", "/c:/x", "/d:/z"},
+			wantWarnings: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			deduped, warnings := config.DedupeMounts(tt.in)
+
+			if len(deduped) != len(tt.wantDeduped) {
+				t.Fatalf("deduped = %v, want %v", deduped, tt.wantDeduped)
+			}
+
+			for i := range deduped {
+				if deduped[i] != tt.wantDeduped[i] {
+					t.Errorf("deduped[%d] = %q, want %q", i, deduped[i], tt.wantDeduped[i])
+				}
+			}
+
+			if len(warnings) != tt.wantWarnings {
+				t.Errorf("warnings = %v, want %d", warnings, tt.wantWarnings)
+			}
+
+			if tt.wantWarnings == 0 && warnings != nil {
+				t.Errorf("expected nil warnings, got %v", warnings)
+			}
+		})
+	}
+}
+
+func TestDedupeMounts_WarningNamesKeptAndDroppedFeatures(t *testing.T) {
+	t.Parallel()
+
+	_, warnings := config.DedupeMounts([]config.MountEntry{
+		{Feature: "keep-me", Mount: "/keep:/x", Priority: 3},
+		{Feature: "drop-me", Mount: "/drop:/x", Priority: 50},
+	})
+
+	if len(warnings) != 1 {
+		t.Fatalf("expected exactly one warning, got %v", warnings)
+	}
+
+	want := `mount destination "/x": keeping "/keep:/x" from feature "keep-me" (priority 3); ` +
+		`dropping "/drop:/x" from feature "drop-me" (priority 50)`
+	if warnings[0] != want {
+		t.Errorf("warning = %q\nwant      %q", warnings[0], want)
+	}
+}
+
 func TestResolveProfile_UnknownProfileReturnsError(t *testing.T) {
 	cleanup := withTempConfigDir(t)
 	defer cleanup()
@@ -1558,13 +1765,13 @@ profiles:
 		t.Fatalf("expected 2 mounts, got %d: %v", len(mounts), mounts)
 	}
 
-	if mounts[0] != "/host:/container" {
-		t.Errorf("expected first mount to be /host:/container, got %q", mounts[0])
+	if mounts[0].Mount != "/host:/container" {
+		t.Errorf("expected first mount to be /host:/container, got %q", mounts[0].Mount)
 	}
 
 	// Second mount should have ~ expanded
-	if mounts[1] == "~/.bashrc:/etc/bashrc:ro" || strings.Contains(mounts[1], "~") {
-		t.Errorf("expected ~ to be expanded in mount, got: %q", mounts[1])
+	if mounts[1].Mount == "~/.bashrc:/etc/bashrc:ro" || strings.Contains(mounts[1].Mount, "~") {
+		t.Errorf("expected ~ to be expanded in mount, got: %q", mounts[1].Mount)
 	}
 }
 
@@ -1688,7 +1895,7 @@ func TestResolveFeatureRunOnly_HasBuildFalseWhenBuildEmpty(t *testing.T) {
 		t.Errorf("expected args to contain only --rm, got %v", args)
 	}
 
-	if len(mounts) != 1 || mounts[0] != "/data:/data" {
+	if len(mounts) != 1 || mounts[0].Mount != "/data:/data" {
 		t.Errorf("expected mounts to contain only /data:/data, got %v", mounts)
 	}
 }
@@ -1726,7 +1933,7 @@ func TestResolveFeatureRunOnly_IgnoresBuildContent(t *testing.T) {
 		t.Errorf("expected args to be [--rm -it], got %v", args)
 	}
 
-	if len(mounts) != 1 || mounts[0] != "/app:/app" {
+	if len(mounts) != 1 || mounts[0].Mount != "/app:/app" {
 		t.Errorf("expected mounts to be [/app:/app], got %v", mounts)
 	}
 
@@ -2178,4 +2385,211 @@ func TestResolveProfileNoArgs_GlobalShellStillExpandsWhenLocalUntrusted(t *testi
 	if len(resolved.Run.Args) != 2 || resolved.Run.Args[0] != "--rm" || resolved.Run.Args[1] != "global-ok" {
 		t.Errorf("expected global run args to be shell-expanded, got %v", resolved.Run.Args)
 	}
+}
+
+// TestLoadConfig_MountPriorityFromGlobalYAMLIsHonored guards against the
+// global config silently dropping mount_priority: conflate decodes via
+// encoding/json, so the field must be reachable through the real load path.
+// Profile order puts b first, so only a priority of 7 on feature a can make a
+// win; if the value were dropped to the default, b would win on order.
+func TestLoadConfig_MountPriorityFromGlobalYAMLIsHonored(t *testing.T) {
+	cleanup := withTempConfigDir(t)
+	defer cleanup()
+
+	if err := config.InitConfig(); err != nil {
+		t.Fatalf("init error: %v", err)
+	}
+
+	paths, _ := config.GetConfigPaths()
+	cfg := `defaults:
+  suffix: test
+  profile: prio
+features:
+  a:
+    run:
+      mounts:
+        - /a:/x
+    mount_priority: 7
+  b:
+    run:
+      mounts:
+        - /b:/x
+profiles:
+  prio:
+    features:
+      - b
+      - a
+`
+	if err := os.WriteFile(paths.ConfigFile, []byte(cfg), 0o600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+
+	conf, err := config.LoadConfig()
+	if err != nil {
+		t.Fatalf("load error: %v", err)
+	}
+
+	if got := conf.Features["a"].MountPriority; got == nil || *got != 7 {
+		t.Fatalf("feature a MountPriority = %v, want 7", got)
+	}
+
+	resolved, err := conf.ResolveProfile(context.Background(), "prio", false)
+	if err != nil {
+		t.Fatalf("resolve error: %v", err)
+	}
+
+	if len(resolved.Run.Mounts) != 1 || resolved.Run.Mounts[0] != "/a:/x" {
+		t.Fatalf("expected mounts [/a:/x] (priority 7 beats default), got %v", resolved.Run.Mounts)
+	}
+
+	if len(resolved.Warnings) != 1 || !strings.Contains(resolved.Warnings[0], "(priority 7)") {
+		t.Errorf("expected one warning naming priority 7, got %v", resolved.Warnings)
+	}
+}
+
+// TestMergeLocal_MountPriorityFromLocalYAMLIsHonored is the project-local
+// counterpart: a local feature's mount_priority must survive LoadLocalConfig
+// (yaml, KnownFields(true)) and MergeLocal, and win a collision.
+func TestMergeLocal_MountPriorityFromLocalYAMLIsHonored(t *testing.T) {
+	conf := newLocalShellTestConfig()
+	conf.Features["global-m"] = config.Feature{Run: config.Run{Mounts: []string{"/g:/x"}}}
+
+	local := loadLocalConfigForTest(t, `features:
+  lp:
+    run:
+      mounts:
+        - /lp:/x
+    mount_priority: 7
+profiles:
+  local-profile:
+    features:
+      - global-m
+      - lp
+`)
+
+	if _, err := conf.MergeLocal(local); err != nil {
+		t.Fatalf("merge local error: %v", err)
+	}
+
+	resolved, err := conf.ResolveProfile(context.Background(), "local-profile", true)
+	if err != nil {
+		t.Fatalf("resolve error: %v", err)
+	}
+
+	if len(resolved.Run.Mounts) != 1 || resolved.Run.Mounts[0] != "/lp:/x" {
+		t.Fatalf("expected mounts [/lp:/x] (local priority 7 beats default), got %v", resolved.Run.Mounts)
+	}
+
+	if len(resolved.Warnings) != 1 || !strings.Contains(resolved.Warnings[0], "(priority 7)") {
+		t.Errorf("expected one warning naming priority 7, got %v", resolved.Warnings)
+	}
+}
+
+func TestResolveProfile_MountPriorityBeatsLaterListedOrder(t *testing.T) {
+	cleanup := withTempConfigDir(t)
+	defer cleanup()
+
+	if err := config.InitConfig(); err != nil {
+		t.Fatalf("init error: %v", err)
+	}
+
+	paths, _ := config.GetConfigPaths()
+	cfg := `defaults:
+  suffix: test
+  profile: dup
+features:
+  a:
+    run:
+      mounts:
+        - /a:/work
+  b:
+    run:
+      mounts:
+        - /b:/work
+    mount_priority: 1
+profiles:
+  dup:
+    features:
+      - a
+      - b
+`
+	if err := os.WriteFile(paths.ConfigFile, []byte(cfg), 0o600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+
+	conf, err := config.LoadConfig()
+	if err != nil {
+		t.Fatalf("load error: %v", err)
+	}
+
+	resolved, err := conf.ResolveProfile(context.Background(), "dup", false)
+	if err != nil {
+		t.Fatalf("resolve error: %v", err)
+	}
+
+	if len(resolved.Run.Mounts) != 1 || resolved.Run.Mounts[0] != "/b:/work" {
+		t.Fatalf("expected mounts [/b:/work], got %v", resolved.Run.Mounts)
+	}
+
+	if len(resolved.Warnings) != 1 {
+		t.Fatalf("expected exactly one warning, got %v", resolved.Warnings)
+	}
+
+	want := `mount destination "/work": keeping "/b:/work" from feature "b" (priority 1); ` +
+		`dropping "/a:/work" from feature "a" (priority 100)`
+	if resolved.Warnings[0] != want {
+		t.Errorf("warning = %q\nwant      %q", resolved.Warnings[0], want)
+	}
+}
+
+func TestResolvedConfig_AppendMountsDedupesAcrossCalls(t *testing.T) {
+	t.Parallel()
+
+	resolved := &config.ResolvedConfig{}
+	resolved.AppendMounts(config.MountEntry{Feature: "p", Mount: "/p:/x", Priority: config.DefaultMountPriority})
+	resolved.AppendMounts(config.MountEntry{Feature: "f", Mount: "/f:/x", Priority: 0})
+
+	if len(resolved.Run.Mounts) != 1 || resolved.Run.Mounts[0] != "/f:/x" {
+		t.Errorf("expected mounts [/f:/x], got %v", resolved.Run.Mounts)
+	}
+
+	if len(resolved.Warnings) != 1 {
+		t.Errorf("expected one warning, got %v", resolved.Warnings)
+	}
+}
+
+func TestResolveFeatureRunOnly_MountEntriesCarryFeatureAndPriority(t *testing.T) {
+	t.Parallel()
+
+	conf := &config.Config{
+		Features: map[string]config.Feature{
+			"hi": {
+				Run:           config.Run{Mounts: []string{"/h:/x"}},
+				MountPriority: intPtr(3),
+			},
+			"lo": {Run: config.Run{Mounts: []string{"/l:/y"}}},
+		},
+	}
+
+	_, mounts, _, err := conf.ResolveFeatureRunOnly(context.Background(), "hi", false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(mounts) != 1 || mounts[0] != (config.MountEntry{Feature: "hi", Mount: "/h:/x", Priority: 3}) {
+		t.Errorf("hi mounts = %+v", mounts)
+	}
+
+	_, mounts, _, err = conf.ResolveFeatureRunOnly(context.Background(), "lo", false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(mounts) != 1 || mounts[0].Priority != config.DefaultMountPriority {
+		t.Errorf("lo mounts = %+v, want default priority", mounts)
+	}
+}
+
+func intPtr(v int) *int {
+	return &v
 }

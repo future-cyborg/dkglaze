@@ -64,10 +64,37 @@ type Defaults struct {
 	Profile string `yaml:"profile"`
 }
 
+// DefaultMountPriority is the mount priority assigned to a feature that does
+// not set mount_priority.
+const DefaultMountPriority = 100
+
 // Feature represents a named bundle of build and run configuration.
 type Feature struct {
 	Build Build `yaml:"build"`
 	Run   Run   `yaml:"run"`
+	// MountPriority ranks this feature's mounts when they collide on a
+	// container destination with another feature's mount: lower numbers win.
+	// Nil (unset) behaves as DefaultMountPriority. Pointer so an explicit 0
+	// (highest possible priority) is distinguishable from "not set".
+	MountPriority *int `yaml:"mount_priority,omitempty" json:"mount_priority,omitempty"`
+}
+
+// mountPriority returns the effective mount priority of f.
+func (f *Feature) mountPriority() int {
+	if f.MountPriority == nil {
+		return DefaultMountPriority
+	}
+
+	return *f.MountPriority
+}
+
+// MountEntry pairs a mount string with the name and priority of the
+// feature that contributed it, so DedupeMounts can resolve destination
+// collisions by priority instead of only by order.
+type MountEntry struct {
+	Feature  string
+	Mount    string
+	Priority int
 }
 
 // Profile represents a named combination of features. If Extends names
@@ -83,6 +110,11 @@ type Profile struct {
 // features cannot contribute build templates or build args.
 type LocalFeature struct {
 	Run Run `yaml:"run"`
+	// MountPriority ranks this feature's mounts when they collide on a
+	// container destination with another feature's mount: lower numbers win.
+	// Nil (unset) behaves as DefaultMountPriority. Pointer so an explicit 0
+	// (highest possible priority) is distinguishable from "not set".
+	MountPriority *int `yaml:"mount_priority,omitempty" json:"mount_priority,omitempty"`
 }
 
 // LocalConfig represents the project-local config file ($PWD/.dkglaze.yml).
@@ -135,6 +167,28 @@ type ResolvedConfig struct {
 	Suffix string
 	Build  Build
 	Run    Run
+	// Warnings holds warnings generated while resolving the profile, e.g. a
+	// dropped duplicate-destination mount. Callers should surface these to
+	// the user.
+	Warnings []string
+
+	// mountEntries is the raw, not-yet-deduplicated list of every mount
+	// contributed so far, in the order each was added. Run.Mounts and
+	// Warnings are always recomputed from this via AppendMounts, so every
+	// mount source for one invocation (profile features, then -f features)
+	// participates in the same priority-based dedup pass.
+	mountEntries []MountEntry
+}
+
+// AppendMounts adds entries to the resolved config's raw mount list and
+// recomputes Run.Mounts and Warnings from the full accumulated list.
+// Always use this instead of appending directly to Run.Mounts, so mounts
+// from every source (e.g. a profile's own features, plus any -f features
+// added afterward) are deduplicated together by destination and priority
+// rather than in separate, inconsistent passes.
+func (resolved *ResolvedConfig) AppendMounts(entries ...MountEntry) {
+	resolved.mountEntries = append(resolved.mountEntries, entries...)
+	resolved.Run.Mounts, resolved.Warnings = DedupeMounts(resolved.mountEntries)
 }
 
 // Paths represents the config files and directories.
@@ -310,7 +364,7 @@ func (conf *Config) MergeLocal(local *LocalConfig) (*LocalProvenance, error) {
 		if conf.Features == nil {
 			conf.Features = map[string]Feature{}
 		}
-		conf.Features[name] = Feature{Run: lf.Run}
+		conf.Features[name] = Feature{Run: lf.Run, MountPriority: lf.MountPriority}
 		prov.Features[name] = true
 	}
 	for name, lp := range local.Profiles {
@@ -390,16 +444,18 @@ func (conf *Config) ResolveProfileNoArgs(ctx context.Context, name string, trust
 }
 
 // ResolveFeatureRunOnly looks up a named feature in conf.Features and returns its
-// expanded Run.Args and Run.Mounts. Build content is ignored by the caller;
-// hasBuild reports whether the feature had non-empty Build content, so callers
-// can warn. Returns errUnknownFeature if the feature name is not found.
+// expanded Run.Args and its expanded mounts as MountEntry values tagged with
+// the feature name and effective mount priority, so callers can feed them to
+// AppendMounts for priority-aware dedup. Build content is ignored by the
+// caller; hasBuild reports whether the feature had non-empty Build content, so
+// callers can warn. Returns errUnknownFeature if the feature name is not found.
 // See ResolveProfile for the meaning of trustLocal; ErrLocalShellNotTrusted is
 // returned for an untrusted local feature with run.args/run.mounts.
 //
 //nolint:revive // function-result-limit: args/mounts/hasBuild/err are clearer as separate return values
 func (conf *Config) ResolveFeatureRunOnly(
 	ctx context.Context, name string, trustLocal bool,
-) (args, mounts []string, hasBuild bool, err error) {
+) (args []string, mounts []MountEntry, hasBuild bool, err error) {
 	feature, ok := conf.Features[name]
 	if !ok {
 		return nil, nil, false, errors.Wrap(fmt.Errorf("%w: %s", errUnknownFeature, name))
@@ -421,7 +477,12 @@ func (conf *Config) ResolveFeatureRunOnly(
 		return nil, nil, hasBuild, errors.Wrap(err)
 	}
 
-	return expandedArgs, expandedMounts, hasBuild, nil
+	mounts = make([]MountEntry, 0, len(expandedMounts))
+	for _, m := range expandedMounts {
+		mounts = append(mounts, MountEntry{Feature: name, Mount: m, Priority: feature.mountPriority()})
+	}
+
+	return expandedArgs, mounts, hasBuild, nil
 }
 
 // ProfileChain returns the ordered list of profile names starting with name
@@ -481,6 +542,8 @@ func (conf *Config) mergeProfile(ctx context.Context, name string, trustLocal bo
 
 	resolved := &ResolvedConfig{Suffix: conf.Defaults.Suffix + "-" + name}
 
+	var entries []MountEntry
+
 	for _, featureName := range featureNames {
 		feature, ok := conf.Features[featureName]
 		if !ok {
@@ -500,8 +563,12 @@ func (conf *Config) mergeProfile(ctx context.Context, name string, trustLocal bo
 			return nil, errors.Wrap(err)
 		}
 
-		resolved.Run.Mounts = append(resolved.Run.Mounts, mounts...)
+		for _, m := range mounts {
+			entries = append(entries, MountEntry{Feature: featureName, Mount: m, Priority: feature.mountPriority()})
+		}
 	}
+
+	resolved.AppendMounts(entries...)
 
 	return resolved, nil
 }
@@ -527,6 +594,56 @@ func (conf *Config) requireLocalShellTrust(name string, feature *Feature, trustL
 	}
 
 	return errors.Wrap(fmt.Errorf("%w: feature %q in local config %s", ErrLocalShellNotTrusted, name, path))
+}
+
+// DedupeMounts returns the mount strings from entries with duplicate
+// container destinations removed: for each destination, the entry with
+// the lowest Priority wins; ties are broken by earliest position in
+// entries. It returns the surviving mounts in their original relative
+// order, plus one warning per dropped entry naming the destination, the
+// feature/mount/priority that was kept, and the feature/mount/priority
+// that was dropped.
+func DedupeMounts(entries []MountEntry) (deduped, warnings []string) {
+	best := make(map[string]int, len(entries)) // destination -> winning index
+
+	for i, e := range entries {
+		dest := mountDestination(e.Mount)
+
+		j, ok := best[dest]
+		if !ok || e.Priority < entries[j].Priority {
+			best[dest] = i
+		}
+	}
+
+	for i, e := range entries {
+		dest := mountDestination(e.Mount)
+		w := entries[best[dest]]
+
+		if best[dest] == i {
+			deduped = append(deduped, e.Mount)
+
+			continue
+		}
+
+		warnings = append(warnings, fmt.Sprintf(
+			"mount destination %q: keeping %q from feature %q (priority %d); dropping %q from feature %q (priority %d)",
+			dest, w.Mount, w.Feature, w.Priority, e.Mount, e.Feature, e.Priority))
+	}
+
+	return deduped, warnings
+}
+
+// mountDestination returns the container-side path of a docker --volume/-v
+// style mount string ("source:destination[:options]"). A mount string with
+// no ':' is a bare path (anonymous/named volume shorthand) and is its own
+// destination.
+func mountDestination(mount string) string {
+	parts := strings.SplitN(mount, ":", 3)
+	if len(parts) == 1 {
+		return parts[0]
+	}
+
+	return parts[1]
 }
 
 func expandMounts(ctx context.Context, mounts []string) ([]string, error) {
