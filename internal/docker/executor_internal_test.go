@@ -590,6 +590,225 @@ func TestRunWith_FeaturesMergedIntoCommand(t *testing.T) {
 	})
 }
 
+// dupMountConfig has two features in one profile whose run mounts collide on
+// the container destination /shared.
+const dupMountConfig = `defaults:
+  suffix: test
+  profile: default
+features:
+  base:
+    build:
+      templates: []
+      args: []
+    run:
+      args: ["--rm"]
+      mounts: ["/shared:/shared"]
+  extra:
+    build:
+      templates: []
+      args: []
+    run:
+      args: []
+      mounts: ["/other:/shared"]
+profiles:
+  default:
+    features:
+      - base
+      - extra
+`
+
+func TestRunWith_DuplicateMountDestinationKeepsFirst(t *testing.T) {
+	setupConfig(t, dupMountConfig)
+	h := &harness{}
+	h.imgs.exists = map[string]bool{tagRun: true}
+
+	err := runWith(context.Background(), h.newDeps(), &RunOptions{Image: "ubuntu:22.04"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertArgvs(t, h.execs.argvs, [][]string{
+		{"docker", "run", "--name", fakeName, "--rm", "--volume", "/shared:/shared", tagRun},
+	})
+}
+
+// prioMountConfig has profile features base and extra colliding on /shared,
+// where extra sets mount_priority 5. forced and late are run-only features
+// intended for -f: forced has priority 0 and late uses the default.
+const prioMountConfig = `defaults:
+  suffix: test
+  profile: default
+features:
+  base:
+    build:
+      templates: []
+      args: []
+    run:
+      args: ["--rm"]
+      mounts: ["/shared:/shared"]
+  extra:
+    build:
+      templates: []
+      args: []
+    run:
+      args: []
+      mounts: ["/other:/shared"]
+    mount_priority: 5
+  forced:
+    build:
+      templates: []
+      args: []
+    run:
+      args: []
+      mounts: ["/forced:/shared"]
+    mount_priority: 0
+  late:
+    build:
+      templates: []
+      args: []
+    run:
+      args: []
+      mounts: ["/late:/shared"]
+profiles:
+  default:
+    features:
+      - base
+      - extra
+`
+
+// TestRunWith_FeatureMountPriorityBeatsProfileMounts checks that a -f feature
+// with a lower mount_priority than every colliding profile mount wins the
+// destination, even though -f features are resolved after the profile.
+func TestRunWith_FeatureMountPriorityBeatsProfileMounts(t *testing.T) {
+	setupConfig(t, prioMountConfig)
+	h := &harness{}
+	h.imgs.exists = map[string]bool{tagRun: true}
+
+	err := runWith(context.Background(), h.newDeps(), &RunOptions{
+		Image: "ubuntu:22.04", Features: []string{"forced"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertArgvs(t, h.execs.argvs, [][]string{
+		{"docker", "run", "--name", fakeName, "--rm", "--volume", "/forced:/shared", tagRun},
+	})
+}
+
+// TestRunWith_ProfileMountPriorityBeatsLaterFeature checks that -f does not
+// win a destination just by being appended last: a profile mount with a
+// lower mount_priority beats a default-priority -f mount.
+func TestRunWith_ProfileMountPriorityBeatsLaterFeature(t *testing.T) {
+	setupConfig(t, prioMountConfig)
+	h := &harness{}
+	h.imgs.exists = map[string]bool{tagRun: true}
+
+	err := runWith(context.Background(), h.newDeps(), &RunOptions{
+		Image: "ubuntu:22.04", Features: []string{"late"},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	assertArgvs(t, h.execs.argvs, [][]string{
+		{"docker", "run", "--name", fakeName, "--rm", "--volume", "/other:/shared", tagRun},
+	})
+}
+
+// dupMountBuildConfig is dupMountConfig with one build template on base, so a
+// run with a missing image goes through ensureImage and the build path.
+const dupMountBuildConfig = `defaults:
+  suffix: test
+  profile: default
+features:
+  base:
+    build:
+      templates: [a]
+      args: []
+    run:
+      args: ["--rm"]
+      mounts: ["/shared:/shared"]
+  extra:
+    build:
+      templates: []
+      args: []
+    run:
+      args: []
+      mounts: ["/other:/shared"]
+profiles:
+  default:
+    features:
+      - base
+      - extra
+`
+
+const dupMountWarning = `mount destination "/shared": keeping "/shared:/shared" from feature "base" (priority 100); ` +
+	`dropping "/other:/shared" from feature "extra" (priority 100)`
+
+// TestRunWith_DuplicateMountWarnsOnceWhenImageExists checks that resolveRun is
+// the only place the dedupe warning is printed for an existing image.
+func TestRunWith_DuplicateMountWarnsOnceWhenImageExists(t *testing.T) {
+	setupConfig(t, dupMountConfig)
+	h := &harness{}
+	h.imgs.exists = map[string]bool{tagRun: true}
+
+	out := captureStdout(t, func() {
+		err := runWith(context.Background(), h.newDeps(), &RunOptions{Image: "ubuntu:22.04"})
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	if n := strings.Count(out, dupMountWarning); n != 1 {
+		t.Errorf("dedupe warning printed %d times, want 1; output:\n%s", n, out)
+	}
+}
+
+// TestRunWith_DuplicateMountWarnsOnceWhenImageMissing covers the build-on-demand
+// path: resolveRun prints the warning and ensureImage's build must not print it again.
+func TestRunWith_DuplicateMountWarnsOnceWhenImageMissing(t *testing.T) {
+	setupConfig(t, dupMountBuildConfig)
+	h := &harness{}
+
+	out := captureStdout(t, func() {
+		err := runWith(context.Background(), h.newDeps(), &RunOptions{Image: "ubuntu:22.04"})
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	if n := strings.Count(out, dupMountWarning); n != 1 {
+		t.Errorf("dedupe warning printed %d times, want 1; output:\n%s", n, out)
+	}
+
+	if len(h.cmds.argvs) == 0 {
+		t.Errorf("missing image must trigger a build")
+	}
+
+	assertArgvs(t, h.execs.argvs, [][]string{
+		{"docker", "run", "--name", fakeName, "--rm", "--volume", "/shared:/shared", tagRun},
+	})
+}
+
+// TestBuildWith_DuplicateMountWarnsOnce checks that standalone build still prints
+// the dedupe warning exactly once.
+func TestBuildWith_DuplicateMountWarnsOnce(t *testing.T) {
+	setupConfig(t, dupMountBuildConfig)
+	h := &harness{}
+
+	out := captureStdout(t, func() {
+		err := buildWith(context.Background(), h.newDeps(), &BuildOptions{Image: "ubuntu:22.04", DryRun: true})
+		if err != nil {
+			t.Errorf("unexpected error: %v", err)
+		}
+	})
+
+	if n := strings.Count(out, dupMountWarning); n != 1 {
+		t.Errorf("dedupe warning printed %d times, want 1; output:\n%s", n, out)
+	}
+}
+
 func TestCleanWith_DryRunRemovesNothing(t *testing.T) {
 	h := &harness{}
 	h.imgs.items = []imageapi.Summary{{ID: "sha256:a"}, {ID: "sha256:b"}}

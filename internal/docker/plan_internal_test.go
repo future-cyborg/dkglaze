@@ -297,15 +297,20 @@ func TestApplyRunFeatures_CollectsArgsAndWarnings(t *testing.T) {
 	}
 	prov := &config.LocalProvenance{Features: map[string]bool{"withbuild": true}}
 
-	extra, warnings, err := applyRunFeatures(context.Background(), conf, prov, &RunOptions{
+	args, mounts, warnings, err := applyRunFeatures(context.Background(), conf, prov, &RunOptions{
 		Features: []string{"withbuild"},
 	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if !slices.Equal(extra.Args, []string{"-x"}) || !slices.Equal(extra.Mounts, []string{"/m:/m"}) {
-		t.Errorf("extra: got %+v", extra)
+	if !slices.Equal(args, []string{"-x"}) {
+		t.Errorf("args: got %q, want [-x]", args)
+	}
+
+	wantMounts := []config.MountEntry{{Feature: "withbuild", Mount: "/m:/m", Priority: config.DefaultMountPriority}}
+	if !slices.Equal(mounts, wantMounts) {
+		t.Errorf("mounts: got %+v, want %+v", mounts, wantMounts)
 	}
 
 	if len(warnings) != 2 ||
@@ -318,7 +323,7 @@ func TestApplyRunFeatures_CollectsArgsAndWarnings(t *testing.T) {
 func TestApplyRunFeatures_UnknownFeatureIsError(t *testing.T) {
 	conf := &config.Config{}
 
-	_, _, err := applyRunFeatures(context.Background(), conf, &config.LocalProvenance{}, &RunOptions{
+	_, _, _, err := applyRunFeatures(context.Background(), conf, &config.LocalProvenance{}, &RunOptions{
 		Features: []string{"missing"},
 	})
 	if err == nil {

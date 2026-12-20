@@ -61,6 +61,15 @@ func Build(ctx context.Context, opts *BuildOptions) error {
 
 // buildWith is the executor behind Build.
 func buildWith(ctx context.Context, d *deps, opts *BuildOptions) error {
+	return buildWithWarnings(ctx, d, opts, true)
+}
+
+// buildWithWarnings is buildWith with control over whether the profile's
+// resolve warnings are printed. ensureImage passes false because runWith's
+// resolveRun already printed the same profile's warnings for this invocation.
+//
+//nolint:revive // flag-parameter: printResolveWarnings is the explicit print gate and reads clearest as a bool
+func buildWithWarnings(ctx context.Context, d *deps, opts *BuildOptions, printResolveWarnings bool) error {
 	if err := validateImageRef(opts.Image); err != nil {
 		return err
 	}
@@ -75,6 +84,10 @@ func buildWith(ctx context.Context, d *deps, opts *BuildOptions) error {
 	resolved, err := conf.ResolveProfile(ctx, sel.Active, opts.TrustLocalShell)
 	if err != nil {
 		return errors.Wrap(err)
+	}
+
+	if printResolveWarnings {
+		printWarnings(resolved.Warnings)
 	}
 
 	plan, err := planBuild(opts.Image, resolved, opts.BuildArgs)
@@ -217,15 +230,17 @@ func resolveRun(
 		return nil, errors.Wrap(err)
 	}
 
-	extra, featureWarnings, err := applyRunFeatures(ctx, conf, prov, opts)
+	extraArgs, extraMounts, featureWarnings, err := applyRunFeatures(ctx, conf, prov, opts)
 	if err != nil {
 		return nil, err
 	}
 
 	printWarnings(featureWarnings)
 
-	resolved.Run.Args = append(resolved.Run.Args, extra.Args...)
-	resolved.Run.Mounts = append(resolved.Run.Mounts, extra.Mounts...)
+	resolved.Run.Args = append(resolved.Run.Args, extraArgs...)
+	resolved.AppendMounts(extraMounts...)
+
+	printWarnings(resolved.Warnings)
 
 	return resolved, nil
 }
@@ -244,9 +259,9 @@ func ensureImage(ctx context.Context, d *deps, opts *RunOptions, newImage string
 	logger.PrintColorErr(logger.Yellow, "Image doesn't exist. Building...")
 
 	// An unset profile falls back to the default inside buildWith, matching the run selection.
-	return errors.Wrap(buildWith(ctx, d, &BuildOptions{
+	return errors.Wrap(buildWithWarnings(ctx, d, &BuildOptions{
 		Image: opts.Image, Profile: opts.Profile, TrustLocalShell: opts.TrustLocalShell,
-	}))
+	}, false))
 }
 
 // printWarnings prints each warning in yellow.
@@ -288,22 +303,22 @@ func localConfigLabel() string {
 	return path
 }
 
-// applyRunFeatures resolves the -f features into the run args and mounts they
-// contribute. Build content on a feature is ignored. The returned warnings are
-// for the caller to print.
+// applyRunFeatures resolves the -f features into the run args and mount entries
+// they contribute. Mount entries carry each feature's name and priority so the
+// caller can dedupe them together with the profile's mounts. Build content on a
+// feature is ignored. The returned warnings are for the caller to print.
+//
+//nolint:revive // function-result-limit: args/mounts/warnings/err are clearer as separate return values
 func applyRunFeatures(
 	ctx context.Context, conf *config.Config, prov *config.LocalProvenance, opts *RunOptions,
-) (config.Run, []string, error) {
-	var (
-		extra    config.Run
-		warnings []string
-		label    = localConfigLabel()
-	)
+) (args []string, mounts []config.MountEntry, warnings []string, err error) {
+	label := localConfigLabel()
 
 	for _, featureName := range opts.Features {
-		args, mounts, hasBuild, err := conf.ResolveFeatureRunOnly(ctx, featureName, opts.TrustLocalShell)
-		if err != nil {
-			return config.Run{}, nil, errors.Wrap(err)
+		featureArgs, featureMounts, hasBuild, resolveErr := conf.ResolveFeatureRunOnly(
+			ctx, featureName, opts.TrustLocalShell)
+		if resolveErr != nil {
+			return nil, nil, nil, errors.Wrap(resolveErr)
 		}
 
 		if hasBuild {
@@ -316,11 +331,11 @@ func applyRunFeatures(
 			warnings = append(warnings, msg)
 		}
 
-		extra.Args = append(extra.Args, args...)
-		extra.Mounts = append(extra.Mounts, mounts...)
+		args = append(args, featureArgs...)
+		mounts = append(mounts, featureMounts...)
 	}
 
-	return extra, warnings, nil
+	return args, mounts, warnings, nil
 }
 
 func pullImage(ctx context.Context, d *deps, image string) error {

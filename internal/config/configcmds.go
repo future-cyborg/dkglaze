@@ -183,6 +183,7 @@ func writeResolvedProfile(sb *strings.Builder, name string, r *ResolvedConfig) {
 	writeResolvedList(sb, "Build Args", args)
 	writeResolvedList(sb, "Run Args", r.Run.Args)
 	writeResolvedList(sb, "Mounts", r.Run.Mounts)
+	writeResolvedList(sb, "Warnings", r.Warnings)
 	fmt.Fprintln(sb)
 }
 
